@@ -1,0 +1,15 @@
+# 僅供「層快取順序」實驗對照：先複製程式碼再安裝相依（不建議用於日常 build）
+FROM python:3.13-slim
+
+WORKDIR /app
+
+ENV PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1
+
+COPY app.py .
+COPY requirements.txt .
+RUN pip install --upgrade pip && pip install -r requirements.txt
+
+EXPOSE 8501
+
+CMD ["streamlit", "run", "app.py", "--server.port=8501", "--server.address=0.0.0.0"]
