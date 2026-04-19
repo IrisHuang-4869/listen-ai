@@ -59,6 +59,7 @@ app.post("/api/dashboard", authMiddleware, async (req, res) => {
   } = req.body || {};
 
   try {
+    // stat 已預先計算 sentiment / top_keywords / trends，無需再呼叫 NLP
     const statResp = await axios.post(`${statUrl}/stats`, {
       include_keywords: includeKeywords,
       exclude_keywords: excludeKeywords,
@@ -70,26 +71,19 @@ app.post("/api/dashboard", authMiddleware, async (req, res) => {
 
     const stats = statResp.data;
     const posts = Array.isArray(stats.posts) ? stats.posts : [];
-    const texts = posts.map((p) => p.content);
-
-    const sentimentResp = await axios.post(`${nlpUrl}/sentiment`, { texts });
-    const sentimentData = sentimentResp.data;
-
-    const classifiedPosts = posts.map((post, idx) => ({
-      ...post,
-      sentiment: sentimentData.classifications?.[idx]?.label || "neutral",
-      sentiment_score: sentimentData.classifications?.[idx]?.score || 0,
-    }));
-
-    const examples = classifiedPosts.slice(0, sampleSize);
+    const examples = posts.slice(0, sampleSize);
 
     return res.json({
-      sentimentPercentage: sentimentData.sentiment_percentage,
+      sentimentPercentage: stats.sentiment_percentage || {
+        positive: 0,
+        neutral: 0,
+        negative: 0,
+      },
       topKeywords: stats.top_keywords || [],
       trends: stats.trends || [],
       examplePosts: examples,
       mentionCount: stats.mention_count || 0,
-      totalAnalyzedPosts: classifiedPosts.length,
+      totalAnalyzedPosts: posts.length,
     });
   } catch (err) {
     const detail = err.response?.data || err.message;

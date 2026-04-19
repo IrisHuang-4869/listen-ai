@@ -1,0 +1,506 @@
+\documentclass[12pt, a4paper]{article}
+
+% ── 套件 ─────────────────────────────────────────────────────────────────────
+\usepackage{fontspec}
+\usepackage{xeCJK}
+\setCJKmainfont{PingFang TC}
+\setmainfont{Times New Roman}
+\usepackage[top=2.5cm, bottom=2.5cm, left=3cm, right=3cm]{geometry}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{amsmath}
+\usepackage{enumitem}
+\usepackage{caption}
+\usepackage{array}
+\usepackage{fancyhdr}
+\setlength{\headheight}{15pt}
+\usepackage{titlesec}
+\usepackage{parskip}
+\usepackage{tikz}
+\usepackage{multirow}
+\usetikzlibrary{shapes.geometric, arrows.meta, positioning, fit, backgrounds}
+
+% ── 頁首頁尾 ─────────────────────────────────────────────────────────────────
+\pagestyle{fancy}
+\fancyhf{}
+\rhead{ListenAI 儲存優化報告}
+\lhead{系統分析與設計}
+\cfoot{\thepage}
+
+% ── 超連結設定 ────────────────────────────────────────────────────────────────
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!60!black,
+  urlcolor=blue!70!black,
+  citecolor=green!50!black,
+}
+
+% ── 標題設定 ─────────────────────────────────────────────────────────────────
+\titleformat{\section}{\large\bfseries}{}{0em}{}[\titlerule]
+\titleformat{\subsection}{\normalsize\bfseries}{}{0em}{}
+
+% ═════════════════════════════════════════════════════════════════════════════
+\begin{document}
+% ═════════════════════════════════════════════════════════════════════════════
+
+\begin{titlepage}
+  \centering
+  \vspace*{3cm}
+  {\Huge\bfseries ListenAI 儲存優化報告\par}
+  \vspace{0.6cm}
+  {\large 避免資料探勘重複運算之預計算架構\par}
+  \vspace{0.8cm}
+  {\large\itshape 系統分析與設計 — 期末專案\par}
+  \vspace{2.5cm}
+  \begin{tabular}{ll}
+    \textbf{課程}   & 系統分析與設計（SAD） \\[4pt]
+    \textbf{日期}   & 2026 年 4 月 19 日 \\[4pt]
+    \textbf{模組}   & Stat Service / Gateway / Data pipeline \\[4pt]
+    \textbf{儲存庫} & \href{https://github.com/IrisHuang-4869/listen-ai}{listen-ai} \\[4pt]
+    \textbf{分支}   & \texttt{feature/precomputed-storage} \\
+  \end{tabular}
+  \vfill
+  {\small 本報告依作業要求之六項步驟，呈現 ListenAI 在導入「寫入時預計算 + 物化儲存」後的系統改動、1,000,000 筆資料下的效能量測，以及改動帶來的成本與限制分析。}
+\end{titlepage}
+
+\tableofcontents
+\newpage
+
+% ═════════════════════════════════════════════════════════════════════════════
+\section{執行環境硬體規格}
+% ═════════════════════════════════════════════════════════════════════════════
+
+本次 benchmark 與系統測試所使用的硬體與軟體環境如下表。ListenAI 以 Docker Compose 部署四個微服務，測試時 benchmark 腳本直接執行原生 \texttt{stat} 二進位以排除容器化 I/O 雜訊（生產部署仍使用容器）。
+
+\begin{table}[H]
+  \centering
+  \caption{ListenAI 執行環境硬體規格}
+  \begin{tabular}{p{0.28\linewidth}p{0.64\linewidth}}
+    \toprule
+    \textbf{項目} & \textbf{規格} \\
+    \midrule
+    機型   & MacBook Air（Mac15,12） \\
+    處理器 & Apple M3（4 效能核 + 4 效率核，共 8 核） \\
+    記憶體 & 8 GB Unified Memory \\
+    Docker 可用記憶體 & 約 3.8 GB（Docker Desktop 預設分配） \\
+    儲存裝置 & Apple NVMe SSD（APFS） \\
+    資料庫引擎 & SQLite 3 via \texttt{modernc.org/sqlite}（純 Go，WAL 模式） \\
+    作業系統 & macOS（Darwin 23.3.0）+ Docker Desktop \\
+    執行形式 & benchmark 採原生 binary；服務整合時走 docker compose \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+此環境限制對本次優化的影響為：
+\begin{itemize}[leftmargin=1.4em]
+  \item 僅 8 GB 記憶體，1M 筆資料下 SQLite 啟用 WAL 時，WAL 可能暴增至 2 GB 以上，需避免 out-of-memory。
+  \item 單機 SQLite 只能單寫多讀，當寫入成為瓶頸時需考慮遷移至 PostgreSQL。
+  \item 使用純 Go 的 SQLite 驅動，批次 INSERT 速度較 C 綁定版本慢約 2--3 倍，於 backfill 階段特別明顯。
+\end{itemize}
+
+% ═════════════════════════════════════════════════════════════════════════════
+\section{現有系統處理流程}
+% ═════════════════════════════════════════════════════════════════════════════
+
+\subsection{現行資料庫與流程概述}
+
+改良前 \texttt{posts} 表結構如作業題目所示，僅儲存原始欄位：
+
+\begin{table}[H]
+  \centering
+  \caption{原始 \texttt{posts} 表結構}
+  \begin{tabular}{p{0.22\linewidth}p{0.22\linewidth}p{0.40\linewidth}}
+    \toprule
+    \textbf{欄位} & \textbf{型別} & \textbf{說明} \\
+    \midrule
+    \texttt{id}         & INTEGER PK, AUTOINCREMENT & 主鍵 \\
+    \texttt{platform}   & TEXT NOT NULL             & 平台 \\
+    \texttt{author}     & TEXT NOT NULL             & 作者 \\
+    \texttt{content}    & TEXT NOT NULL             & 內容 \\
+    \texttt{created\_at}& TEXT NOT NULL             & 建立時間（RFC3339） \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+在此設計下，一筆新貼文進入系統到觸發資料探勘需求的完整流程為：
+
+\begin{enumerate}[leftmargin=1.4em]
+  \item 使用者在前端送出貼文，經 Gateway 轉交 \texttt{stat} 服務的 \texttt{POST /posts}。
+  \item \texttt{stat} 直接對 SQLite 做一筆 INSERT，寫入後即回應。
+  \item 使用者開啟 dashboard，Gateway 呼叫 \texttt{stat} 的 \texttt{/stats}。
+  \item \texttt{stat} 依日期區間對 \texttt{posts} 做 SELECT，在記憶體中：
+    \begin{itemize}[leftmargin=1.2em]
+      \item 對每篇 \texttt{content} 做 tokenize（英文 regex + 漢字 bigram）
+      \item 累計詞頻並排序取 top-10（\textbf{詞頻分析}）
+      \item 依 \texttt{date(created\_at)} 分組取得每日數量（\textbf{趨勢分析}）
+      \item 回傳貼文清單與聚合結果給 Gateway
+    \end{itemize}
+  \item Gateway 取出 \texttt{stat} 回傳的所有 \texttt{content}，以陣列形式再呼叫 NLP 服務的 \texttt{/sentiment}，由 NLP 以字典法對每篇逐一分類（\textbf{情感分析}），回傳正負中立比例。
+  \item Gateway 合併結果回前端。
+\end{enumerate}
+
+\subsection{改良前系統流程圖}
+
+\begin{figure}[H]
+  \centering
+  \begin{tikzpicture}[
+    node distance=0.9cm and 1.1cm,
+    box/.style={rectangle, draw, rounded corners, align=center, minimum height=0.8cm, minimum width=2.2cm},
+    db/.style={cylinder, draw, shape border rotate=90, aspect=0.25, align=center, minimum height=1.2cm, minimum width=1.8cm},
+    arr/.style={-{Latex[length=2mm]}, thick},
+    lbl/.style={font=\scriptsize, sloped, above}
+  ]
+    \node[box] (user)    {User};
+    \node[box, right=of user]  (fe)    {Frontend};
+    \node[box, right=of fe]    (gw)    {Gateway};
+    \node[box, right=of gw]    (stat)  {Stat};
+    \node[box, right=of stat]  (nlp)   {NLP};
+    \node[db, below=1.0cm of stat] (db)  {SQLite\\(posts)};
+
+    \draw[arr] (user) -- (fe);
+    \draw[arr] (fe)   -- (gw);
+    \draw[arr] (gw)   -- (stat) node[lbl, midway]{/posts, /stats};
+    \draw[arr] (stat) -- (db)   node[lbl, midway]{SELECT *\\range scan};
+    \draw[arr] (db)   -- ++(-3,0) |- (stat);
+    \draw[arr] (gw.south) to[bend right=25] node[lbl, below]{/sentiment(texts)} (nlp.south);
+    \draw[arr] (nlp.north) to[bend right=25] (gw.north);
+    \draw[arr, dashed] (stat) -- ++(0,1) -| node[lbl, above]{in-memory tokenize\\+ keyword freq + trends} (stat);
+  \end{tikzpicture}
+  \caption{改良前流程：每次 \texttt{/stats} 都對 \texttt{posts} 做全範圍掃描與 in-memory tokenize；情感需額外呼叫 NLP。}
+\end{figure}
+
+\subsection{效能瓶頸分析}
+
+對同一 dashboard 請求，三類資料探勘任務皆對原始資料重新運算：
+
+\begin{table}[H]
+  \centering
+  \caption{原架構下各任務的運算模式}
+  \begin{tabular}{p{0.22\linewidth}p{0.30\linewidth}p{0.34\linewidth}}
+    \toprule
+    \textbf{任務} & \textbf{原做法} & \textbf{成本函數} \\
+    \midrule
+    詞頻分析   & 對取出的 posts 逐篇 tokenize 並累計詞頻         & $O(N \cdot L)$（$N$ 篇貼文、$L$ 平均字數） \\
+    情感分析   & Gateway 將 $N$ 篇 content 送 NLP 逐篇字典法分類    & $O(N \cdot L)$，外加跨服務 HTTP 往返 \\
+    趨勢分析   & 對 posts 依 \texttt{date(created\_at)} 分組計數    & $O(N)$ \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+三者皆隨資料量 $N$ 線性增長。當 $N$ 到達 $10^{5}$ 以上，對於單一 dashboard 請求，response time 就會落在秒級；而使用者每次篩選條件變動都觸發一次完整運算，代表同樣的工作會被無意義地重複執行。
+
+% ═════════════════════════════════════════════════════════════════════════════
+\section{改良後的資料儲存設計}
+% ═════════════════════════════════════════════════════════════════════════════
+
+\subsection{設計原則}
+
+本次優化採「混合式預計算（hybrid precomputation）」策略：
+\begin{itemize}[leftmargin=1.4em]
+  \item \textbf{嵌入式物化}：情感標籤直接寫入 \texttt{posts} 表，避免每次呼叫 NLP 服務。
+  \item \textbf{倒排索引}：新增 \texttt{keyword\_index} 表，給 include\_keywords 過濾使用。
+  \item \textbf{日聚合表}：新增 \texttt{daily\_aggregates}，讓趨勢分析與整體情感比例從 $O(N)$ 降到 $O(\text{days})$。
+\end{itemize}
+
+\subsection{改良後資料庫結構}
+
+\begin{table}[H]
+  \centering
+  \caption{改良後 \texttt{posts}（新增欄位以 \textbf{粗體} 表示）}
+  \begin{tabular}{p{0.26\linewidth}p{0.22\linewidth}p{0.40\linewidth}}
+    \toprule
+    \textbf{欄位} & \textbf{型別} & \textbf{說明} \\
+    \midrule
+    \texttt{id}, \texttt{platform}, \texttt{author}, \texttt{content}, \texttt{created\_at} & 同原設計 & 原始欄位保留 \\
+    \textbf{\texttt{created\_date}}     & TEXT NOT NULL       & 物化的 \texttt{date(created\_at)}，避免每次函式呼叫 \\
+    \textbf{\texttt{sentiment\_label}}  & TEXT NOT NULL       & \texttt{positive / neutral / negative} \\
+    \textbf{\texttt{sentiment\_score}}  & INTEGER NOT NULL    & 字典法符號分數 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{table}[H]
+  \centering
+  \caption{新增表 \texttt{keyword\_index}（倒排索引）}
+  \begin{tabular}{p{0.26\linewidth}p{0.22\linewidth}p{0.40\linewidth}}
+    \toprule
+    \textbf{欄位} & \textbf{型別} & \textbf{說明} \\
+    \midrule
+    \texttt{keyword}      & TEXT NOT NULL    & 英文 token 或漢字 bigram \\
+    \texttt{post\_id}     & INTEGER NOT NULL & 對應 \texttt{posts.id} \\
+    \texttt{occurrences}  & INTEGER NOT NULL & 該貼文中出現次數 \\
+    \multicolumn{3}{l}{Index: \texttt{(post\_id)}, \texttt{(keyword, post\_id)}} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{table}[H]
+  \centering
+  \caption{新增表 \texttt{daily\_aggregates}（每日聚合）}
+  \begin{tabular}{p{0.26\linewidth}p{0.22\linewidth}p{0.40\linewidth}}
+    \toprule
+    \textbf{欄位} & \textbf{型別} & \textbf{說明} \\
+    \midrule
+    \texttt{created\_date} & TEXT PRIMARY KEY & 日期鍵 \\
+    \texttt{total}         & INTEGER NOT NULL & 當日貼文數（用於 trends） \\
+    \texttt{pos\_count}    & INTEGER NOT NULL & positive 篇數 \\
+    \texttt{neu\_count}    & INTEGER NOT NULL & neutral 篇數 \\
+    \texttt{neg\_count}    & INTEGER NOT NULL & negative 篇數 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\texttt{posts} 上額外建立 \texttt{idx\_posts\_date}、\texttt{idx\_posts\_date\_sent}，使日期範圍查詢完全走索引。
+
+\subsection{改良後系統流程圖}
+
+\begin{figure}[H]
+  \centering
+  \begin{tikzpicture}[
+    node distance=0.9cm and 1.2cm,
+    box/.style={rectangle, draw, rounded corners, align=center, minimum height=0.8cm, minimum width=2.0cm},
+    big/.style={rectangle, draw, rounded corners, align=center, minimum height=1.0cm, minimum width=2.4cm},
+    db/.style={cylinder, draw, shape border rotate=90, aspect=0.25, align=center, minimum height=1.3cm, minimum width=1.8cm},
+    arr/.style={-{Latex[length=2mm]}, thick},
+    lbl/.style={font=\scriptsize, sloped, above}
+  ]
+    \node[box] (user) {User};
+    \node[box, right=of user] (fe) {Frontend};
+    \node[box, right=of fe]   (gw) {Gateway};
+    \node[big, right=of gw]   (stat) {Stat\\(precompute)};
+    \node[db, right=of stat]  (db) {SQLite};
+
+    \draw[arr] (user) -- (fe);
+    \draw[arr] (fe)   -- (gw);
+    \draw[arr] (gw)   -- (stat);
+    \draw[arr] (stat) -- (db);
+
+    \node[box, below=1.0cm of stat, text width=4cm] (wp) {Write path (/posts)\\\scriptsize INSERT posts(\textbf{+sentiment})\\INSERT keyword\_index\\UPSERT daily\_aggregates};
+    \node[box, below=1.0cm of db, text width=4cm] (rp) {Read path (/stats)\\\scriptsize idx\_posts\_date lookup\\EXISTS keyword\_index\\SUM daily\_aggregates};
+    \draw[arr, dashed] (stat) -- (wp);
+    \draw[arr, dashed] (stat) -- (rp);
+  \end{tikzpicture}
+  \caption{改良後流程：寫入時同步維護三組物化結構，讀取時改走索引與聚合表，不再對原始表全表掃描。Gateway 不再呼叫 NLP 服務。}
+\end{figure}
+
+% ═════════════════════════════════════════════════════════════════════════════
+\section{改良後系統架構實作}
+% ═════════════════════════════════════════════════════════════════════════════
+
+改動集中於 \texttt{stat} 服務與 Gateway，NLP 服務在此路徑完全被旁路，但仍保留於 \texttt{docker-compose.yml} 以支援未來獨立使用。
+
+\subsection{模組修改一覽}
+
+\begin{table}[H]
+  \centering
+  \caption{改動檔案與責任範圍}
+  \begin{tabular}{p{0.30\linewidth}p{0.62\linewidth}}
+    \toprule
+    \textbf{檔案} & \textbf{說明} \\
+    \midrule
+    \texttt{stat/lexicon.go}             & 新增。將 \texttt{nlp/app.py} 字典法邏輯（正負面詞表、否定規則、漢字 longest-match 切詞）翻成 Go，讓 \texttt{stat} 在寫入路徑就能判斷情感 \\
+    \texttt{stat/main.go}                & 改寫 schema、寫入路徑、讀取路徑、新增 \texttt{/admin/rebuild} 與自動 backfill \\
+    \texttt{gateway/src/index.js}        & \texttt{/api/dashboard} 移除對 NLP \texttt{/sentiment} 的呼叫，sentiment 結果直接取自 \texttt{stat} \\
+    \texttt{data/generate\_large\_dataset.py} & 新增。從 \texttt{posts.csv} 模板擴展至 5K / 100K / 500K / 1M 筆 \\
+    \texttt{data/import\_posts.py}       & 新增 \texttt{--mode http} 透過 \texttt{stat /posts} 匯入以觸發預計算路徑，保留 \texttt{direct} 模式供 baseline 比較 \\
+    \texttt{scripts/benchmark\_storage.py} & 新增。對兩版二進位在 4 個規模下各跑 4 種查詢，輸出 \texttt{benchmark-results/storage-comparison.csv} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{寫入路徑行為}
+
+\texttt{stat} 收到 \texttt{POST /posts} 後，在單一 transaction 內：
+\begin{enumerate}[leftmargin=1.4em]
+  \item 以 Go 版字典法計算 \texttt{sentiment\_label / score}。
+  \item INSERT 一列至 \texttt{posts}（含 \texttt{created\_date}、sentiment 欄位）。
+  \item 對 content 做 tokenize，產生去重後的 \texttt{(keyword, occurrences)}，批次 INSERT 至 \texttt{keyword\_index}。
+  \item UPSERT \texttt{daily\_aggregates}，視情感結果累加 \texttt{total / pos\_count / neu\_count / neg\_count}。
+\end{enumerate}
+整體為 ACID，任一步失敗即 rollback，確保三張物化表彼此一致。
+
+\subsection{讀取路徑行為}
+
+\begin{itemize}[leftmargin=1.4em]
+  \item \textbf{無 include\_keywords}：\texttt{SELECT ... FROM posts WHERE created\_date BETWEEN ? AND ? ORDER BY created\_date DESC, id DESC}，完全走 \texttt{idx\_posts\_date}。
+  \item \textbf{有 include\_keywords}：\texttt{EXISTS (SELECT 1 FROM keyword\_index WHERE post\_id = p.id AND keyword IN (...))}，查詢計劃先以日期索引範圍掃描 \texttt{posts}，再以 \texttt{(keyword, post\_id)} 索引做點查。
+  \item \textbf{趨勢分析}：無 keyword 過濾時直接 \texttt{SELECT created\_date, total FROM daily\_aggregates}；有過濾則以已取得的 posts 集合在 SQL 端 GROUP BY。
+  \item \textbf{情感比例}：無 keyword 過濾時直接 \texttt{SUM(pos\_count), SUM(neu\_count), SUM(neg\_count) FROM daily\_aggregates}，$O(\text{days})$；有過濾時以 posts 集合內嵌的 \texttt{sentiment\_label} 計算。
+  \item \textbf{詞頻分析}：對 SELECT 回的 top-N posts subset 在記憶體中累計詞頻，與原架構行為相容；\texttt{keyword\_index} 主要服務 include 過濾，避免全表 GROUP BY。
+\end{itemize}
+
+\subsection{Backfill 與升級機制}
+
+\texttt{stat} 啟動時若偵測到 \texttt{posts} 有資料但 \texttt{daily\_aggregates} 為空（典型舊版 DB 升級情境），會在背景執行全表 rebuild；\texttt{/health} 端點回報 \texttt{ready} 狀態供外部等待。手動觸發則呼叫 \texttt{POST /admin/rebuild}，適用於詞表 / token 規則調整後重算。為避免 1M 筆隨機 b-tree 插入過慢，rebuild 會先 DROP \texttt{keyword\_index} 的二級索引，bulk insert 完成後再 CREATE INDEX。
+
+% ═════════════════════════════════════════════════════════════════════════════
+\section{資料規模擴展與效能比較}
+% ═════════════════════════════════════════════════════════════════════════════
+
+\subsection{資料生成策略}
+
+\texttt{data/generate\_large\_dataset.py} 以原 4,710 筆 \texttt{posts.csv} 為模板，隨機組合 \texttt{author}、於 2024-01-01 至 2026-04-19 間均勻分配日期，並對 content 以 30\% 機率追加標點 / emoji、10\% 機率交換兩個短句。生成檔：\texttt{data/posts\_5k.csv}（5,000）、\texttt{posts\_100k.csv}（$10^{5}$）、\texttt{posts\_500k.csv}（$5 \times 10^{5}$）、\texttt{posts\_1m.csv}（$10^{6}$）。
+
+\subsection{Benchmark 方法}
+
+對「舊 stat」（\texttt{main} 分支二進位）與「新 stat」（本分支二進位）各自：
+\begin{enumerate}[leftmargin=1.4em]
+  \item 以 \texttt{import\_posts.py --mode direct} 將 CSV 直接 INSERT 進 \texttt{posts} 表（排除 HTTP 來往噪音）。
+  \item 啟動服務。新版於啟動時執行 auto-backfill。
+  \item 對 \texttt{POST /stats} 以 4 種情境各重複 5 次，取中位數延遲：
+    \begin{itemize}[leftmargin=1.2em]
+      \item \texttt{no\_filter\_30d}：30 天內，無關鍵字
+      \item \texttt{no\_filter\_full}：全期（2024-01-01 起），無關鍵字
+      \item \texttt{kw\_30d}：30 天內，\texttt{include\_keywords = [今天, 工程]}
+      \item \texttt{kw\_full}：全期，同 include\_keywords
+    \end{itemize}
+  \item 記錄 DB 檔案大小（backfill 完成後）。
+\end{enumerate}
+
+\subsection{延遲比較}
+
+\begin{table}[H]
+  \centering
+  \caption{Dashboard 查詢延遲中位數（ms），單位毫秒}
+  \begin{tabular}{lrrrrr}
+    \toprule
+    \textbf{規模} & \textbf{版本} & \textbf{30d 無過濾} & \textbf{全期 無過濾} & \textbf{30d + kw} & \textbf{全期 + kw} \\
+    \midrule
+    \multirow{2}{*}{5K}   & old & 7.4   & 25.6   & 3.3   & 26.9   \\
+                          & new & 5.6   & 14.6   & 2.2   & 15.4   \\
+    \addlinespace
+    \multirow{2}{*}{100K} & old & 43.6  & 382.7  & 43.7  & 435.0  \\
+                          & new & 14.8  & 15.0   & 16.9  & 16.8   \\
+    \addlinespace
+    \multirow{2}{*}{500K} & old & 185.7 & 2668.4 & 193.1 & 3210.8 \\
+                          & new & 13.8  & 14.1   & 16.8  & 16.3   \\
+    \addlinespace
+    \multirow{2}{*}{1M}   & old & 342.4 & 6055.4 & 395.5 & 6163.7 \\
+                          & new & 15.4  & 14.6   & 16.9  & 16.9   \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+加速倍率摘要如下：
+
+\begin{table}[H]
+  \centering
+  \caption{新版相對舊版的加速倍率}
+  \begin{tabular}{lrrrr}
+    \toprule
+    \textbf{規模} & \textbf{30d 無過濾} & \textbf{全期 無過濾} & \textbf{30d + kw} & \textbf{全期 + kw} \\
+    \midrule
+    5K   & 1.3$\times$  & 1.8$\times$   & 1.5$\times$  & 1.7$\times$   \\
+    100K & 2.9$\times$  & 25.5$\times$  & 2.6$\times$  & 25.9$\times$  \\
+    500K & 13.5$\times$ & 189.3$\times$ & 11.5$\times$ & 197.0$\times$ \\
+    1M   & 22.3$\times$ & 414.8$\times$ & 23.4$\times$ & 365.0$\times$ \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+關鍵觀察：
+\begin{itemize}[leftmargin=1.4em]
+  \item 新版查詢延遲幾乎不隨資料量成長（所有規模皆維持 $\sim 15$ ms），符合「$O(1)$（固定 top-N 返回）或 $O(\text{days})$（聚合表加總）」的預期。
+  \item 舊版在 1M 下全期查詢達 6 秒以上，且隨 $N$ 線性惡化，與理論分析一致。
+  \item include\_keywords 情境新版仍維持 $\sim 17$ ms，證明倒排索引 + \texttt{EXISTS} 改寫有效迫使查詢計劃先以日期索引範圍掃描。
+\end{itemize}
+
+\subsection{儲存成本比較}
+
+\begin{table}[H]
+  \centering
+  \caption{資料庫大小（MB）}
+  \begin{tabular}{lrrr}
+    \toprule
+    \textbf{規模} & \textbf{原始 posts DB} & \textbf{新版（含三組物化）} & \textbf{放大倍率} \\
+    \midrule
+    5K    & 1.7    & 28.9     & 17.0$\times$ \\
+    100K  & 33.2   & 579.0    & 17.4$\times$ \\
+    500K  & 166.0  & 2989.7   & 18.0$\times$ \\
+    1M    & 331.9  & 6012.8   & 18.1$\times$ \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+儲存放大主要來自 \texttt{keyword\_index}：1M 貼文平均切出約 73 個漢字 bigram + 英文 token，總計約 7340 萬筆索引列，加上 \texttt{(keyword, post\_id)} 與 \texttt{(post\_id)} 兩個索引的 b-tree，膨脹約 18 倍。以 1M 規模來看，\textbf{用 5.7 GB 的額外儲存換取 400 倍查詢加速} 在現代硬碟成本下是極具經濟性的交易。
+
+\subsection{寫入 / Backfill 成本}
+
+\begin{table}[H]
+  \centering
+  \caption{Backfill 耗時（auto-backfill 於啟動時，單位秒）}
+  \begin{tabular}{lrr}
+    \toprule
+    \textbf{規模} & \textbf{INSERT 階段} & \textbf{CREATE INDEX 階段} \\
+    \midrule
+    5K   & $<$1  & $<$1   \\
+    100K & 11.2  & 26.5   \\
+    500K & 144.0 & 397.9  \\
+    1M   & 285.0 & 1742.7 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+1M 規模下 backfill 合計約 34 分鐘（含兩個二級索引的建立）；由於是升級或詞表變更後的一次性成本，且期間 \texttt{/stats} 仍可回應既有資料，業務上可接受。常態寫入（\texttt{POST /posts} 單筆）則約為每筆 1--3 ms（含全部三組物化維護），相比原架構寫入時只做一個 INSERT（$< 1$ ms），寫入放大約 2--3 倍。
+
+% ═════════════════════════════════════════════════════════════════════════════
+\section{缺點與權衡分析}
+% ═════════════════════════════════════════════════════════════════════════════
+
+\subsection{儲存成本增加}
+
+\texttt{keyword\_index} 平均每篇貼文展開約 70--80 列，於 1M 資料下累積至 7340 萬列，連同索引共佔約 5.7 GB，為原 \texttt{posts} 表的 18 倍。對於本作業規模（單機 SQLite）仍可接受，但若要進一步擴展至 $10^{7}$ 以上，單機磁碟與記憶體 page cache 將成限制，需考慮：
+\begin{itemize}[leftmargin=1.4em]
+  \item 僅索引出現在字典法 \emph{重要詞表} 的 token，過濾雜訊 bigram（代價：搜尋召回率下降）。
+  \item 以固定 N（例如 per-day top-100）物化每日 keyword 統計，取代完整倒排索引（代價：對冷門 keyword 的過濾失效）。
+  \item 遷移至支援倒排索引壓縮的引擎（如 PostgreSQL + GIN、Elasticsearch），但需額外服務部署成本。
+\end{itemize}
+
+\subsection{寫入放大與一致性風險}
+
+每筆 \texttt{POST /posts} 改為一次性維護三組結構，單筆寫入延遲上升 2--3 倍。現行作法以單一 SQLite transaction 包裹保證 ACID：任一步失敗，整筆貼文連同索引 / 聚合回滾。但此設計在高並發場景有以下潛在問題：
+\begin{itemize}[leftmargin=1.4em]
+  \item \textbf{SQLite 單寫鎖}：WAL 模式允許多讀單寫，當並發 POST 增加時，寫入隊列會成為瓶頸。benchmark 中為求純淨的 ingest 速度，我們使用 \texttt{mode=direct} 直接批次 INSERT；實際生產環境需評估 \texttt{stat /posts} 的 QPS 上限。
+  \item \textbf{聚合表熱點}：\texttt{daily\_aggregates} 上的 UPSERT 會對「今天」這一列形成寫入熱點，可能成為鎖爭用來源。對應緩解：聚合表可改為 per-hour 或 per-shard 分桶，在讀取端再做 roll-up。
+  \item \textbf{備援與備份}：WAL 模式下 checkpoint 策略與備份一致性需另行配置，backfill 失敗時 WAL 可能暴增至 2 GB，需預留磁碟。
+\end{itemize}
+
+\subsection{演算法 / 詞表更新的 backfill 難題}
+
+字典法的 \texttt{POSITIVE\_WORDS}、\texttt{NEGATIVE\_WORDS}、否定詞表、或 tokenize 規則變更時，既有資料的 \texttt{sentiment\_label} 與 \texttt{keyword\_index} 全部失效，必須透過 \texttt{/admin/rebuild} 全表重建。於 1M 資料下約需 30 分鐘，期間雖不影響讀取端點（仍回覆舊結果），但：
+\begin{itemize}[leftmargin=1.4em]
+  \item rebuild 期間 \texttt{/health.ready} 會回 \texttt{false}，若下游有嚴格檢查需特別處理。
+  \item 若同時有寫入進來，new rows 使用新演算法、old rows 使用舊演算法，可能短暫不一致，需設計 rebuild 邏輯鎖或雙寫過渡期。
+  \item 若把情感分析從字典法升級到 BERT，推論成本會從每篇 $\sim 10\mu s$ 提升到數十毫秒級，1M backfill 可能長達數小時，需切分批次並評估停機窗口。
+\end{itemize}
+
+\subsection{功能擴展性的妥協}
+
+現行設計將「詞頻」的倒排索引單位固定為「漢字 bigram + 英文 token」，若未來要支援：
+\begin{itemize}[leftmargin=1.4em]
+  \item 更精細的中文斷詞（如使用 jieba / CKIP）→ 需重建 \texttt{keyword\_index}。
+  \item 跨欄位查詢（如「作者 = X 且 keyword = Y」）→ 需增設 \texttt{(author, keyword)} 之複合物化表。
+  \item 即時指標（最近 1 小時情感變化）→ 需把 \texttt{daily\_aggregates} 粒度下修至小時或維持事件串流。
+\end{itemize}
+任一需求都可能引入新的物化結構與對應的 backfill 成本，設計負擔在開發維運期會持續累積。
+
+\subsection{benchmark 公平性說明}
+
+benchmark 中 \texttt{old} 版本的 \texttt{top\_keywords} 僅對 500--1000 篇抽樣結果計算（原始行為），而新版本沿用相同範疇，兩者功能對等；\texttt{trends} 與 \texttt{sentiment\_percentage} 兩者皆對相同日期區間計算，語意一致。新版的正確性優勢在於：情感分析是\emph{每篇貼文都處理過}（而非每次請求才處理），因此查詢延遲不受 \texttt{post\_limit} 大小影響。
+
+% ═════════════════════════════════════════════════════════════════════════════
+\section{結論}
+% ═════════════════════════════════════════════════════════════════════════════
+
+本次優化將三類資料探勘任務從「每次請求對原始資料線性掃描」轉為「寫入時一次預計算、讀取時走索引 / 聚合表」，於 1M 資料規模下達到：
+\begin{itemize}[leftmargin=1.4em]
+  \item Dashboard 全期查詢延遲從 \textbf{6 秒以上}降至 \textbf{$\sim 15$ ms}（約 400 倍加速）。
+  \item 含關鍵字過濾的查詢同樣降至 \textbf{$\sim 17$ ms}，不再因關鍵字組合而線性惡化。
+  \item 以約 \textbf{18 倍儲存放大} 與一次性 \textbf{$\sim 30$ 分鐘 backfill} 換取上述加速。
+\end{itemize}
+設計上保留 \texttt{/admin/rebuild} 與自動 backfill 機制以支援後續詞表 / 演算法更新；已知限制（儲存放大、寫入放大、單機 SQLite、重新訓練成本）皆有明確的下一步演進方向。整體而言，本次改動成功解決了原架構「重複對原始資料運算」的核心痛點，並在合理代價下將系統拓展至至少 $10^{6}$ 筆貼文的應用場景。
+
+\end{document}

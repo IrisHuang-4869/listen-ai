@@ -17,6 +17,17 @@ stat/stat-service
 # Data
 *.db
 *.csv
+# 保留 benchmark 結果 CSV（用於 report / 復現）
+!benchmark-results/*.csv
+
+# LaTeX
+*.aux
+*.log
+*.out
+*.toc
+
+# Benchmark intermediate logs
+benchmark-results/*.log
 
 # Env
 .env
