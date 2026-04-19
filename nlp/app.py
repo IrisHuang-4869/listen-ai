@@ -1,11 +1,13 @@
 import os
 import re
 from collections import Counter
+from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI
 from pydantic import BaseModel
 
-app = FastAPI(title="listen-ai-nlp")
+# ── 字典法詞表（Lexicon-based fallback） ─────────────────────────────────────
 
 POSITIVE_WORDS = {
     "good",
@@ -155,6 +157,54 @@ def classify_text(text: str) -> tuple[str, int]:
     return "neutral", score
 
 
+# ── TF-IDF 模型（主要方法） ───────────────────────────────────────────────────
+
+_ML_MODEL: dict | None = None  # {"vectorizer", "centroids", "labels"}
+
+
+def _load_ml_model() -> dict | None:
+    """載入 train.py 產生的 TF-IDF + centroid 模型；失敗則回傳 None。"""
+    model_path = Path(__file__).parent / "model" / "tfidf_centroid.pkl"
+    if not model_path.exists():
+        return None
+    try:
+        import joblib  # type: ignore
+        return joblib.load(model_path)
+    except Exception as exc:
+        print(f"[nlp] 無法載入 TF-IDF 模型：{exc}，改用字典法")
+        return None
+
+
+def classify_text_ml(text: str, model: dict) -> tuple[str, float]:
+    """
+    純 TF-IDF 分類：計算輸入向量與各類別 centroid 的 cosine similarity，
+    取最相似者。回傳 (label, similarity)。
+    """
+    from sklearn.metrics.pairwise import cosine_similarity  # type: ignore
+
+    vec = model["vectorizer"].transform([text])
+    sims = cosine_similarity(vec, model["centroids"])[0]
+    best_idx = int(sims.argmax())
+    return str(model["labels"][best_idx]), float(sims[best_idx])
+
+
+# ── FastAPI 應用程式 ───────────────────────────────────────────────────────────
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global _ML_MODEL
+    _ML_MODEL = _load_ml_model()
+    if _ML_MODEL is not None:
+        print("[nlp] TF-IDF 模型載入成功，使用 TF-IDF 模式")
+    else:
+        print("[nlp] 未找到 TF-IDF 模型，使用字典法（Lexicon）模式")
+    yield
+
+
+app = FastAPI(title="listen-ai-nlp", lifespan=lifespan)
+
+
 class SentimentRequest(BaseModel):
     texts: list[str]
 
@@ -162,7 +212,7 @@ class SentimentRequest(BaseModel):
 class SentimentItem(BaseModel):
     text: str
     label: str
-    score: int
+    score: float  # TF-IDF 模式為 cosine similarity（0–1），字典法為符號分數（整數轉 float）
 
 
 class SentimentResponse(BaseModel):
@@ -172,7 +222,13 @@ class SentimentResponse(BaseModel):
 
 @app.get("/health")
 def health() -> dict[str, str]:
-    return {"status": "ok", "service": "nlp", "port": os.getenv("NLP_PORT", "8001")}
+    mode = "tfidf" if _ML_MODEL is not None else "lexicon"
+    return {
+        "status": "ok",
+        "service": "nlp",
+        "port": os.getenv("NLP_PORT", "8001"),
+        "mode": mode,
+    }
 
 
 @app.post("/sentiment", response_model=SentimentResponse)
@@ -181,7 +237,13 @@ def sentiment(req: SentimentRequest) -> SentimentResponse:
     counts = Counter({"positive": 0, "neutral": 0, "negative": 0})
 
     for text in req.texts:
-        label, score = classify_text(text)
+        if _ML_MODEL is not None:
+            label, confidence = classify_text_ml(text, _ML_MODEL)
+            score = confidence
+        else:
+            label, raw_score = classify_text(text)
+            score = float(raw_score)
+
         counts[label] += 1
         results.append(SentimentItem(text=text, label=label, score=score))
 

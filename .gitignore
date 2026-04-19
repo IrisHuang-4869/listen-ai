@@ -20,3 +20,12 @@ stat/stat-service
 
 # Env
 .env
+
+# LaTeX（報告編譯產物）
+nlp_optimization_report.aux
+nlp_optimization_report.log
+nlp_optimization_report.out
+nlp_optimization_report.toc
+
+# 基準測試日誌（體積大、非必要版本化）
+benchmark-results/

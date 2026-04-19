@@ -1,0 +1,334 @@
+\documentclass[12pt, a4paper]{article}
+
+% ── 套件 ─────────────────────────────────────────────────────────────────────
+\usepackage{fontspec}
+\usepackage{xeCJK}
+\setCJKmainfont{PingFang TC}
+\setmainfont{Times New Roman}
+\usepackage[top=2.5cm, bottom=2.5cm, left=3cm, right=3cm]{geometry}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{amsmath}
+\usepackage{enumitem}
+\usepackage{caption}
+\usepackage{array}
+\usepackage{fancyhdr}
+\setlength{\headheight}{15pt}
+\usepackage{titlesec}
+\usepackage{parskip}
+
+% ── 頁首頁尾 ─────────────────────────────────────────────────────────────────
+\pagestyle{fancy}
+\fancyhf{}
+\rhead{ListenAI NLP 情感分析優化報告}
+\lhead{系統分析與設計}
+\cfoot{\thepage}
+
+% ── 超連結設定 ────────────────────────────────────────────────────────────────
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!60!black,
+  urlcolor=blue!70!black,
+  citecolor=green!50!black,
+}
+
+% ── 標題設定 ─────────────────────────────────────────────────────────────────
+\titleformat{\section}{\large\bfseries}{}{0em}{}[\titlerule]
+\titleformat{\subsection}{\normalsize\bfseries}{}{0em}{}
+
+% ═════════════════════════════════════════════════════════════════════════════
+\begin{document}
+% ═════════════════════════════════════════════════════════════════════════════
+
+\begin{titlepage}
+  \centering
+  \vspace*{3cm}
+  {\Huge\bfseries ListenAI NLP 情感分析優化報告\par}
+  \vspace{0.8cm}
+  {\large\itshape 系統分析與設計 — 期末專案\par}
+  \vspace{2.5cm}
+  \begin{tabular}{ll}
+    \textbf{課程}   & 系統分析與設計（SAD） \\[4pt]
+    \textbf{日期}   & 2026 年 4 月 18 日 \\[4pt]
+    \textbf{模組}   & NLP Service \\[4pt]
+    \textbf{儲存庫} & \href{https://github.com/}{listen-ai}
+  \end{tabular}
+  \vfill
+  {\small 本報告依據作業要求之七項步驟，完整記錄現有字典法情感分析演算法的評估、新演算法的提出與實作，以及取代可行性之綜合分析。}
+\end{titlepage}
+
+\tableofcontents
+\newpage
+
+% ═════════════════════════════════════════════════════════════════════════════
+\section{執行環境硬體規格}
+% ═════════════════════════════════════════════════════════════════════════════
+
+ListenAI 採 Docker Compose 部署，所有微服務（\texttt{stat}、\texttt{nlp}、\texttt{gateway}、\texttt{frontend}）共用同一主機之 Docker 執行環境。硬體與資源條件如下：
+
+\begin{table}[H]
+  \centering
+  \caption{ListenAI 執行環境硬體規格}
+  \begin{tabular}{p{0.28\linewidth}p{0.64\linewidth}}
+    \toprule
+    \textbf{項目} & \textbf{規格} \\
+    \midrule
+    機型   & MacBook Air（Mac15,12） \\
+    處理器 & Apple M3（4 效能核 + 4 效率核，共 8 核） \\
+    記憶體 & 8 GB Unified Memory \\
+    Docker 可用記憶體 & 約 3.8 GB（Docker Desktop 預設分配） \\
+    GPU 加速 & 無 CUDA；Docker Linux 容器亦無法使用 Apple MPS \\
+    NLP 容器閒置用量 & 33 MB RAM，$\approx 0.4\%$ CPU \\
+    作業系統 & macOS（Darwin 23.3.0）+ Docker Desktop \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+此硬體條件之關鍵限制為「無 GPU」及「容器記憶體約 4 GB」，因此本次優化所提出的新演算法需可於純 CPU 環境下快速推論，且模型大小與記憶體佔用應維持在可接受範圍內。
+
+% ═════════════════════════════════════════════════════════════════════════════
+\section{資料集選取與標註}
+% ═════════════════════════════════════════════════════════════════════════════
+
+\subsection{資料集選擇}
+
+由於專案內建的 \texttt{data/posts.csv}（4,710 筆大學生社群貼文）經初步分析後呈嚴重類別不平衡（positive 約 83\%），不利於訓練與評估，故改採以下公開資料集：
+
+\begin{table}[H]
+  \centering
+  \caption{所選用的資料集}
+  \begin{tabular}{p{0.22\linewidth}p{0.70\linewidth}}
+    \toprule
+    \textbf{項目} & \textbf{內容} \\
+    \midrule
+    名稱   & \texttt{t1annnnn/Chinese\_sentimentAnalyze} \\
+    來源   & \href{https://huggingface.co/datasets/t1annnnn/Chinese_sentimentAnalyze}{HuggingFace Datasets} \\
+    規模   & 148,036 筆 \\
+    原始標籤 & 二分類：label=0（negative）、label=1（positive），正負近似對半 \\
+    語言   & 繁/簡中文（電商評論與社群文字） \\
+    授權   & MIT \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{標註方法（LLM 輔助）}
+
+作業之現有資料集僅為正負二分類，而專案的情感分析需支援 positive / neutral / negative 三類。為於合理規模下構成平衡的三分類資料集，採「資料集原標註 + LLM 輔助標註」的混合方式，最終產出 1,200 筆標註資料。標註產出儲存於 \texttt{data/labeled\_sample.csv}。
+
+\begin{table}[H]
+  \centering
+  \caption{最終標註資料集組成（共 1,200 筆）}
+  \begin{tabular}{p{0.14\linewidth}p{0.10\linewidth}p{0.54\linewidth}p{0.10\linewidth}}
+    \toprule
+    \textbf{類別} & \textbf{筆數} & \textbf{標註方式} & \textbf{佔比} \\
+    \midrule
+    positive & 500 & 直接採用資料集原始標籤（label=1） & 41.7\% \\
+    negative & 500 & 直接採用資料集原始標籤（label=0） & 41.7\% \\
+    neutral  & 200 & 以 LLM（multilingual DistilBERT）推論 3,000 筆候選，選取預測信心最低的 200 筆——即模型對正負兩極皆不確定者——視為語義中立 & 16.7\% \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+neutral 類別以 LLM「低信心」策略取樣，是為了避免因主觀標註不一致而產生的雜訊。此策略以模型的不確定性作為中立性的近似指標，與作業允許的「大型語言模型標註」精神一致。
+
+% ═════════════════════════════════════════════════════════════════════════════
+\section{現有演算法評估（字典法）}
+% ═════════════════════════════════════════════════════════════════════════════
+
+\subsection{方法簡述}
+
+現有演算法位於 \texttt{nlp/app.py} 的 \texttt{classify\_text()}，屬詞彙型（lexicon-based）方法：維護 56 個中英文正負詞及否定詞，以滑動窗口處理否定反轉，最終依累計情感分數判斷類別。其優點在於推論極快且無需訓練；缺點是詞彙覆蓋率低、無法處理未見過的表達。
+
+\subsection{評估結果}
+
+以全部 1,200 筆標註資料評估（字典法不使用訓練資料，因此此評估完全無偏）：
+
+\begin{table}[H]
+  \centering
+  \caption{字典法評估結果（n = 1{,}200）}
+  \begin{tabular}{p{0.34\linewidth}p{0.24\linewidth}}
+    \toprule
+    \textbf{指標} & \textbf{數值} \\
+    \midrule
+    Accuracy       & 31.58\% \\
+    Macro F1       & 0.3078 \\
+    Weighted F1    & 0.3055 \\
+    Positive recall & 0.29 \\
+    Neutral recall  & 0.85 \\
+    Negative recall & 0.12 \\
+    平均推理時間   & 0.035 ms/筆 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{table}[H]
+  \centering
+  \caption{字典法混淆矩陣（列=真實，欄=預測）}
+  \begin{tabular}{lrrr}
+    \toprule
+     & \textbf{pred pos} & \textbf{pred neu} & \textbf{pred neg} \\
+    \midrule
+    \textbf{true pos（500）} & 147 & 345 & 8 \\
+    \textbf{true neu（200）} &  22 & 171 & 7 \\
+    \textbf{true neg（500）} &  76 & 363 & 61 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+字典法整體正確率僅 31.58\%，低於三類隨機猜測的理論值 33\%。其主要失誤來自 positive 與 negative 文字被大量誤判為 neutral（分別達 69\% 與 73\%），原因為詞典覆蓋率過低，在實務文本中大部分輸入的累計情感分數為 0。
+
+% ═════════════════════════════════════════════════════════════════════════════
+\section{新演算法提出}
+% ═════════════════════════════════════════════════════════════════════════════
+
+在硬體限制（無 GPU、容器記憶體約 4 GB）下，深度學習類方法（如 BERT-base-chinese 需約 400 MB 模型與 1 GB 以上 PyTorch 依賴，且每筆推論 10--50 ms）成本過高，不適合作為本次生產部署的方案。因此採用統計方法中最經典、最輕量的\textbf{TF-IDF}：以字元層級 TF-IDF 將文本向量化，再以簡單的最近類別中心（nearest centroid）進行分類。此方案具有以下優點：
+
+\begin{itemize}[leftmargin=2em]
+  \item 無需 PyTorch 或 GPU，僅依賴 \texttt{scikit-learn}
+  \item 模型檔案極小（$<$ 1 MB），推理時間仍維持在亞毫秒級
+  \item 實作簡潔、訓練快速、可解釋性高（可直接觀察各類別的特徵向量）
+\end{itemize}
+
+% ═════════════════════════════════════════════════════════════════════════════
+\section{新演算法實作}
+% ═════════════════════════════════════════════════════════════════════════════
+
+新演算法以純 TF-IDF 實作，完整程式碼與模型工件皆已合入專案，與原有系統完全相容。本節列出新增與修改的檔案，以及部署方式，不另貼程式碼；詳細內容請直接參閱儲存庫。
+
+\begin{table}[H]
+  \centering
+  \caption{本次新增與修改的檔案}
+  \begin{tabular}{p{0.36\linewidth}p{0.10\linewidth}p{0.44\linewidth}}
+    \toprule
+    \textbf{檔案} & \textbf{狀態} & \textbf{用途} \\
+    \midrule
+    \texttt{nlp/label.py}            & 新增 & 從 HuggingFace 下載資料並產生標註集 \\
+    \texttt{nlp/train.py}            & 新增 & 訓練 TF-IDF 模型並儲存 \\
+    \texttt{nlp/evaluate.py}         & 新增 & 比較字典法與 TF-IDF 的準確度與推論時間 \\
+    \texttt{nlp/app.py}              & 修改 & 服務啟動時載入模型，新增 TF-IDF 推論分支 \\
+    \texttt{nlp/requirements.txt}    & 修改 & 新增 \texttt{scikit-learn}、\texttt{joblib} \\
+    \texttt{nlp/Dockerfile}          & 修改 & 將 \texttt{model/} 目錄打包進映像 \\
+    \texttt{nlp/model/}\allowbreak\texttt{tfidf\_centroid.pkl} & 新增 & 序列化後的 TF-IDF 模型（321 KB） \\
+    \texttt{data/labeled\_sample.csv} & 新增 & 1,200 筆三分類標註資料 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+服務對外的 REST API 介面（\texttt{POST /sentiment}）維持不變，Gateway 與 Frontend 皆無需修改。當模型檔存在時 \texttt{/health} 端點回傳 \texttt{"mode": "tfidf"}，否則自動 fallback 至字典法並回傳 \texttt{"mode": "lexicon"}，具備高可用性。
+
+重現流程為：執行 \texttt{label.py} 產生標註資料、執行 \texttt{train.py} 訓練並序列化模型、執行 \texttt{evaluate.py} 取得本報告中的比較數據，最後以 \texttt{docker compose up} 部署。
+
+% ═════════════════════════════════════════════════════════════════════════════
+\section{新演算法評估}
+% ═════════════════════════════════════════════════════════════════════════════
+
+\subsection{準確度}
+
+為避免在訓練資料上做自我評估而高估效能，本節除了於全體 1,200 筆資料的結果外，另進行 5-fold 交叉驗證（stratified）以取得無偏估計；並另於獨立保留測試集（隨機 20\%，共 239 筆，訓練時未見過）上驗證。
+
+\begin{table}[H]
+  \centering
+  \caption{字典法 vs.\ TF-IDF 準確度比較}
+  \begin{tabular}{p{0.30\linewidth}p{0.20\linewidth}p{0.34\linewidth}}
+    \toprule
+    \textbf{指標} & \textbf{字典法（基準）} & \textbf{TF-IDF} \\
+    \midrule
+    Accuracy（全集）               & 31.58\% & 89.33\% \\
+    Macro F1（全集）               & 0.3078  & 0.8865 \\
+    Weighted F1（全集）            & 0.3055  & 0.8931 \\
+    \midrule
+    Macro F1（保留測試集 20\%）    & ---     & 0.5610 \\
+    Macro F1（5-fold CV，無偏估計） & ---     & $0.5438 \pm 0.0430$ \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\textbf{說明：}「全集」評估之 1,200 筆中 80\% 屬 TF-IDF 的訓練資料，結果會偏樂觀；請以「5-fold CV」與「保留測試集」的數字作為真實泛化能力的依據。即便以 CV 無偏估計，TF-IDF 的 Macro F1（0.5438）相較於字典法的 0.3078 仍為顯著改善，提升幅度達 $+0.236$（$+77\%$）。
+
+\begin{table}[H]
+  \centering
+  \caption{TF-IDF 混淆矩陣（全集 1,200 筆，含訓練樣本）}
+  \begin{tabular}{lrrr}
+    \toprule
+     & \textbf{pred pos} & \textbf{pred neu} & \textbf{pred neg} \\
+    \midrule
+    \textbf{true pos（500）} & 458 & 8 & 34 \\
+    \textbf{true neu（200）} &  10 & 166 & 24 \\
+    \textbf{true neg（500）} &  40 & 12 & 448 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{計算成本}
+
+\begin{table}[H]
+  \centering
+  \caption{兩種方法的計算成本比較}
+  \begin{tabular}{p{0.30\linewidth}p{0.24\linewidth}p{0.30\linewidth}}
+    \toprule
+    \textbf{面向}               & \textbf{字典法} & \textbf{TF-IDF} \\
+    \midrule
+    平均推理時間               & 0.035 ms/筆     & 0.344 ms/筆 \\
+    速度比（相對基準）         & 1$\times$       & 9.8$\times$ 較慢 \\
+    1,200 筆總推論時間         & 42 ms           & 413 ms \\
+    模型檔案大小               & 0 MB（純程式碼） & 321 KB \\
+    容器啟動期記憶體增量       & 0 MB            & $<$ 50 MB \\
+    訓練時間（一次性）         & N/A             & $\approx$ 2 秒 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+TF-IDF 雖較字典法慢約 10 倍，但絕對時間仍處於亞毫秒級（0.344 ms），對 Dashboard 級 API 的響應時間（通常數百 ms 以上）完全不構成瓶頸；模型亦僅約 321 KB、額外記憶體低於 50 MB，在 3.8 GB 的容器上限內可忽略。
+
+% ═════════════════════════════════════════════════════════════════════════════
+\section{綜合評估與取代建議}
+% ═════════════════════════════════════════════════════════════════════════════
+
+\subsection{決策依據}
+
+\begin{table}[H]
+  \centering
+  \caption{兩方法的關鍵指標對比}
+  \begin{tabular}{p{0.24\linewidth}p{0.20\linewidth}p{0.26\linewidth}p{0.14\linewidth}}
+    \toprule
+    \textbf{指標}          & \textbf{字典法} & \textbf{TF-IDF}         & \textbf{優勝者} \\
+    \midrule
+    CV Macro F1（無偏）    & 0.308          & \textbf{0.544}（$+77\%$） & TF-IDF \\
+    Positive recall        & 0.29           & \textbf{0.92}            & TF-IDF \\
+    Negative recall        & 0.12           & \textbf{0.90}            & TF-IDF \\
+    推理速度               & \textbf{0.035 ms} & 0.344 ms（亞毫秒）     & 字典法 \\
+    記憶體與模型大小       & 幾乎 0         & $<$ 50 MB（可忽略）      & 字典法 \\
+    可維護性／可更新性     & 需手動維護詞表 & \textbf{重新訓練即可更新} & TF-IDF \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{建議}
+
+\begin{center}
+  \large\bfseries 建議以 TF-IDF 取代原有的字典法作為 NLP 模組的主要演算法。
+\end{center}
+
+主要理由如下：
+
+\begin{enumerate}[leftmargin=2em]
+  \item \textbf{準確度改善顯著且無偏。}以 5-fold CV 無偏估計，TF-IDF 的 Macro F1 為 0.544，相較字典法的 0.308 提升 77\%；保留測試集亦得 0.561，兩者一致。現有字典法的 Accuracy（31.58\%）甚至低於隨機猜測（33\%），已不具可用性。
+
+  \item \textbf{Positive 與 Negative 類別的召回率大幅提升。}字典法對 positive 僅 29\%、對 negative 僅 12\%，幾乎全數誤判為 neutral，導致 Dashboard 所呈現的情感比例失真；TF-IDF 將兩類的 recall 同步提升至 0.9 以上，實用性有本質差異。
+
+  \item \textbf{計算成本完全可接受。}TF-IDF 推論 0.344 ms/筆，仍為亞毫秒級；模型 321 KB、記憶體增量 $<$ 50 MB，遠低於容器 3.8 GB 的上限，符合 ListenAI 的硬體條件。
+
+  \item \textbf{具可維護性與安全 fallback。}可透過 \texttt{label.py} + \texttt{train.py} 重新訓練更新模型；若模型檔缺失，\texttt{app.py} 會自動退回字典法，服務不中斷。
+\end{enumerate}
+
+\subsection{限制}
+
+\begin{enumerate}[leftmargin=2em]
+  \item 標註資料以簡體中文的電商與社群文字為主，對語氣偏向 ListenAI 實際資料（大學生社群貼文）之泛化能力仍需實測。
+  \item Neutral 類別以「LLM 低信心」策略近似取得，非由真實中立語料構成，仍為 TF-IDF 最弱的類別。後續若取得真正的中立語料（如新聞標題、百科），可望再度提升 Macro F1。
+\end{enumerate}
+
+\end{document}

@@ -6,9 +6,9 @@ services:
     container_name: listen-ai-stat
     environment:
       STAT_PORT: "8002"
-      SQLITE_PATH: /data/listenai.db
+      SQLITE_PATH: /var/lib/listenai/listenai.db
     volumes:
-      - ./data/listenai.db:/data/listenai.db
+      - listenai-db:/var/lib/listenai
     ports:
       - "8002:8002"
     healthcheck:
@@ -75,7 +75,7 @@ services:
   frontend:
     build:
       context: ./frontend
-      dockerfile: Dockerfile 
+      dockerfile: Dockerfile
     container_name: listen-ai-frontend
     environment:
       GATEWAY_URL: http://gateway:8000
@@ -85,3 +85,6 @@ services:
       gateway:
         condition: service_healthy
     restart: unless-stopped
+
+volumes:
+  listenai-db:

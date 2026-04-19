@@ -1,3 +1,5 @@
 fastapi==0.116.1
 uvicorn==0.35.0
 pydantic==2.11.7
+scikit-learn==1.8.0
+joblib==1.5.3
